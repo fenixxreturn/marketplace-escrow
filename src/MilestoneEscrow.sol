@@ -101,9 +101,23 @@ contract MilestoneEscrow is ReentrancyGuard {
         uint256 amount,
         uint64 reviewWindow
     ) external nonReentrant returns (uint256 id) {
-        if (freelancer == address(0) || arbiter == address(0) || amount == 0) {
+        // The arbiter must be neutral, so it cannot be either party, and the
+        // client cannot also be the freelancer.
+        if (
+            freelancer == address(0) || arbiter == address(0) || amount == 0
+                || freelancer == msg.sender || arbiter == msg.sender || arbiter == freelancer
+        ) {
             revert InvalidParams();
         }
+
+        // Escrow whatever actually lands in the contract, not the requested
+        // amount. Fee-on-transfer or rebasing tokens deliver less than `amount`;
+        // recording the true received value keeps each agreement's payout from
+        // dipping into the pooled balance of other agreements.
+        uint256 balanceBefore = token.balanceOf(address(this));
+        token.safeTransferFrom(msg.sender, address(this), amount);
+        uint256 received = token.balanceOf(address(this)) - balanceBefore;
+        if (received == 0) revert InvalidParams();
 
         id = nextAgreementId++;
         agreements[id] = Agreement({
@@ -111,15 +125,13 @@ contract MilestoneEscrow is ReentrancyGuard {
             freelancer: freelancer,
             arbiter: arbiter,
             token: token,
-            amount: amount,
+            amount: received,
             reviewWindow: reviewWindow,
             deliveredAt: 0,
             state: State.Funded
         });
 
-        emit AgreementCreated(id, msg.sender, freelancer, arbiter, address(token), amount, reviewWindow);
-
-        token.safeTransferFrom(msg.sender, address(this), amount);
+        emit AgreementCreated(id, msg.sender, freelancer, arbiter, address(token), received, reviewWindow);
     }
 
     /// @notice Freelancer marks the work as delivered, starting the review window.
@@ -148,6 +160,21 @@ contract MilestoneEscrow is ReentrancyGuard {
         Agreement storage a = agreements[id];
         if (msg.sender != a.client) revert NotClient();
         if (a.state != State.Delivered) revert InvalidState(a.state);
+
+        a.state = State.Refunded;
+        emit Refunded(id, a.amount);
+
+        a.token.safeTransfer(a.client, a.amount);
+    }
+
+    /// @notice Client cancels a still-funded agreement before any delivery and
+    ///         takes the funds back. Mirror of autoRelease: it protects the
+    ///         client from a freelancer who never delivers, just as autoRelease
+    ///         protects the freelancer from a passive client.
+    function cancel(uint256 id) external nonReentrant {
+        Agreement storage a = agreements[id];
+        if (msg.sender != a.client) revert NotClient();
+        if (a.state != State.Funded) revert InvalidState(a.state);
 
         a.state = State.Refunded;
         emit Refunded(id, a.amount);

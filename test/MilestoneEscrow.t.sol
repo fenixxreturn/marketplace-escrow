@@ -52,6 +52,28 @@ contract ReentrantERC20 is ERC20 {
     }
 }
 
+/// @dev ERC20 that burns a 10% fee on every ordinary transfer, so the
+///      recipient receives less than the sent amount (fee-on-transfer token).
+contract FeeOnTransferToken is ERC20 {
+    address constant SINK = address(0xdead);
+
+    constructor() ERC20("Fee", "FEE") {}
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) {
+            uint256 fee = value / 10;
+            super._update(from, SINK, fee);
+            super._update(from, to, value - fee);
+        } else {
+            super._update(from, to, value);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -415,5 +437,80 @@ contract MilestoneEscrowTest is Test {
         vm.prank(arbiter);
         vm.expectRevert(MilestoneEscrow.InvalidBps.selector);
         escrow.resolveDispute(id, bps);
+    }
+
+    // Cancel from Funded ---------------------------------------------------
+
+    function test_Cancel_ClientRecoversBeforeDelivery() public {
+        uint256 id = _create();
+
+        vm.prank(client);
+        escrow.cancel(id);
+
+        assertEq(uint8(_state(id)), uint8(MilestoneEscrow.State.Refunded));
+        assertEq(token.balanceOf(client), AMOUNT);
+        assertEq(token.balanceOf(address(escrow)), 0);
+    }
+
+    function test_RevertWhen_CancelAfterDelivered() public {
+        uint256 id = _create();
+        vm.prank(freelancer);
+        escrow.markDelivered(id);
+
+        vm.prank(client);
+        vm.expectRevert(
+            abi.encodeWithSelector(MilestoneEscrow.InvalidState.selector, MilestoneEscrow.State.Delivered)
+        );
+        escrow.cancel(id);
+    }
+
+    function test_RevertWhen_NonClientCancels() public {
+        uint256 id = _create();
+        vm.prank(rando);
+        vm.expectRevert(MilestoneEscrow.NotClient.selector);
+        escrow.cancel(id);
+    }
+
+    // Distinct-party guards ------------------------------------------------
+
+    function test_RevertWhen_FreelancerIsClient() public {
+        vm.startPrank(client);
+        token.approve(address(escrow), AMOUNT);
+        vm.expectRevert(MilestoneEscrow.InvalidParams.selector);
+        escrow.createAgreement(client, arbiter, IERC20(address(token)), AMOUNT, WINDOW);
+        vm.stopPrank();
+    }
+
+    function test_RevertWhen_ArbiterIsParty() public {
+        vm.startPrank(client);
+        token.approve(address(escrow), AMOUNT);
+        vm.expectRevert(MilestoneEscrow.InvalidParams.selector);
+        escrow.createAgreement(freelancer, freelancer, IERC20(address(token)), AMOUNT, WINDOW);
+        vm.stopPrank();
+    }
+
+    // Fee-on-transfer accounting -------------------------------------------
+
+    function test_FeeOnTransferToken_EscrowsReceivedNotRequested() public {
+        FeeOnTransferToken fee = new FeeOnTransferToken();
+        fee.mint(client, AMOUNT);
+        uint256 expectedReceived = AMOUNT - AMOUNT / 10; // 10% fee burned inbound
+
+        vm.startPrank(client);
+        fee.approve(address(escrow), AMOUNT);
+        uint256 id = escrow.createAgreement(freelancer, arbiter, IERC20(address(fee)), AMOUNT, WINDOW);
+        vm.stopPrank();
+
+        // The agreement records what actually landed, and the pool holds exactly that.
+        (,,,, uint256 storedAmount,,,) = escrow.agreements(id);
+        assertEq(storedAmount, expectedReceived);
+        assertEq(fee.balanceOf(address(escrow)), expectedReceived);
+
+        // Releasing drains the escrow to zero with no cross-agreement shortfall.
+        vm.prank(freelancer);
+        escrow.markDelivered(id);
+        vm.prank(client);
+        escrow.approve(id);
+        assertEq(fee.balanceOf(address(escrow)), 0);
     }
 }
